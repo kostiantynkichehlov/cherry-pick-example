@@ -1,0 +1,162 @@
+name: Cherry-pick Command
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+env:
+  MAIN_BRANCH: main
+  STAGING_BRANCH: staging
+
+jobs:
+  cherry_staging:
+    if: ${{ github.event.issue.pull_request != null && startsWith(github.event.comment.body, '/cherry-staging') }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get PR info
+        id: pr_info
+        run: |
+          PR_URL=${{ github.event.issue.pull_request.url }}
+          PR_DATA=$(gh api "$PR_URL")
+          HEAD_REF=$(echo "$PR_DATA" | jq -r .head.ref)
+          BASE_REF=$(echo "$PR_DATA" | jq -r .base.ref)
+          TITLE=$(echo "$PR_DATA" | jq -r .title)
+          echo "head_ref=$HEAD_REF" >> $GITHUB_OUTPUT
+          echo "base_ref=$BASE_REF" >> $GITHUB_OUTPUT
+          echo "title=$TITLE" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure PR targets main branch
+        id: validate
+        run: |
+          BASE=${{ steps.pr_info.outputs.base_ref }}
+          if [ "$BASE" != "${{ env.MAIN_BRANCH }}" ]; then
+            echo "PR targets '$BASE', expected '${{ env.MAIN_BRANCH }}' — skipping."
+            exit 1
+          fi
+
+      - name: Configure git user
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Cherry-pick commits to staging branch
+        id: cherry
+        run: |
+          HEAD_REF=${{ steps.pr_info.outputs.head_ref }}
+          NEW_BRANCH="${HEAD_REF}-${{ env.STAGING_BRANCH }}"
+
+          git fetch origin ${{ env.STAGING_BRANCH }}
+          git fetch origin "$HEAD_REF" || true
+
+          # If branch already exists remotely, fetch it; otherwise create from staging
+          if git ls-remote --exit-code origin "$NEW_BRANCH" &>/dev/null; then
+            echo "Branch $NEW_BRANCH already exists."
+            git fetch origin "$NEW_BRANCH":"$NEW_BRANCH" || true
+            git checkout "$NEW_BRANCH"
+          else
+            git checkout origin/${{ env.STAGING_BRANCH }} -b "$NEW_BRANCH"
+          fi
+
+          COMMITS=$(gh api repos/${{ github.repository }}/pulls/${{ github.event.issue.number }}/commits --jq '.[].sha')
+
+          CHERRY_FAILED=0
+          NEW_COMMITS=0
+
+          for COMMIT in $COMMITS; do
+            if git merge-base --is-ancestor $COMMIT HEAD; then
+              echo "Commit $COMMIT already in $NEW_BRANCH."
+              continue
+            fi
+
+            NEW_COMMITS=1
+
+            if ! git cherry-pick $COMMIT; then
+              # If cherry-pick produced an empty change (already applied), skip it
+              if git diff --quiet && git diff --cached --quiet; then
+                echo "Commit $COMMIT produced an empty cherry-pick (already applied). Skipping."
+                git cherry-pick --skip || true
+                continue
+              fi
+
+              echo "Cherry-pick of $COMMIT failed (conflict)."
+              CHERRY_FAILED=1
+              git cherry-pick --abort
+              git reset --hard origin/${{ env.STAGING_BRANCH }}
+              break
+            fi
+          done
+
+          if [ "$CHERRY_FAILED" = "0" ] && [ "$NEW_COMMITS" = "1" ]; then
+            git push origin "$NEW_BRANCH"
+            echo "Cherry-pick applied and branch updated."
+          elif [ "$NEW_COMMITS" = "0" ]; then
+            echo "No new commits to apply."
+          else
+            echo "Cherry-pick failed."
+          fi
+
+          echo "branch_name=$NEW_BRANCH" >> $GITHUB_OUTPUT
+          echo "cherry_failed=$CHERRY_FAILED" >> $GITHUB_OUTPUT
+          echo "new_commits=$NEW_COMMITS" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add stage label
+        if: ${{ always() }}
+        run: |
+          gh pr edit ${{ github.event.issue.number }} --add-label "stage" || true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comment on failure
+        if: ${{ steps.cherry.outputs.cherry_failed == '1' }}
+        run: |
+          gh issue comment ${{ github.event.issue.number }} --body "$(printf '%s\n' \
+            "⚠️ **Cherry-pick to \`${{ env.STAGING_BRANCH }}\` failed**" \
+            "" \
+            "A branch was created for manual fix:" \
+            "" \
+            "\`${{ steps.cherry.outputs.branch_name }}\`" \
+            "" \
+            "Please resolve the conflicts manually and push your changes.")"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comment when no new commits
+        if: ${{ steps.cherry.outputs.cherry_failed == '0' && steps.cherry.outputs.new_commits == '0' }}
+        run: |
+          gh issue comment ${{ github.event.issue.number }} --body "$(printf '%s\n' \
+            "ℹ️ **No new commits to cherry-pick**" \
+            "" \
+            "Branch \`${{ steps.cherry.outputs.branch_name }}\` already includes all commits.")"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comment on success
+        if: ${{ steps.cherry.outputs.cherry_failed == '0' && steps.cherry.outputs.new_commits == '1' }}
+        run: |
+          PR_LINK="https://github.com/${{ github.repository }}/compare/${{ env.STAGING_BRANCH }}...${{ steps.cherry.outputs.branch_name }}?expand=1"
+          gh issue comment ${{ github.event.issue.number }} --body "$(printf '%s\n' \
+            "✅ **Cherry-pick successful!**" \
+            "" \
+            "A new branch has been created and pushed:" \
+            "" \
+            "\`${{ steps.cherry.outputs.branch_name }}\`" \
+            "" \
+            "You can create a pull request from it to \`${{ env.STAGING_BRANCH }}\`:" \
+            "👉 ${PR_LINK}")"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
